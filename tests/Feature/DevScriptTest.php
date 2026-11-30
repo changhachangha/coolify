@@ -95,6 +95,89 @@ function devInstanceEnv(string $name): string
     return file_get_contents(test()->devRoot."/main/.dev-instances/{$name}.env");
 }
 
+// A checkout whose .env has no explicit APP_URL, so the tailnet detection decides the host.
+function dropExplicitAppUrl(): void
+{
+    file_put_contents(test()->devRoot.'/main/.env', "DEV_BIND_ADDRESS=127.0.0.1\n");
+}
+
+// Fake `tailscale`: logs every call and answers status/serve the way a real tailnet does.
+function installTailscaleFake(array $options = []): void
+{
+    $status = match ($options['status'] ?? 'up') {
+        'down' => <<<'JSON'
+{
+  "BackendState": "Stopped",
+  "Self": {
+    "DNSName": "phone-dev.tailnet.ts.net.",
+    "Online": false
+  },
+  "CurrentTailnet": {
+    "MagicDNSEnabled": true
+  },
+  "CertDomains": []
+}
+JSON,
+        'no-cert' => <<<'JSON'
+{
+  "BackendState": "Running",
+  "Self": {
+    "DNSName": "phone-dev.tailnet.ts.net.",
+    "Online": true
+  },
+  "CurrentTailnet": {
+    "MagicDNSEnabled": true
+  },
+  "CertDomains": [
+  ]
+}
+JSON,
+        default => <<<'JSON'
+{
+  "BackendState": "Running",
+  "Self": {
+    "DNSName": "phone-dev.tailnet.ts.net.",
+    "Online": true
+  },
+  "CurrentTailnet": {
+    "MagicDNSEnabled": true
+  },
+  "CertDomains": [
+    "phone-dev.tailnet.ts.net"
+  ]
+}
+JSON,
+    };
+    $serveStatus = $options['serve_status'] ?? '{}';
+    $serveResult = ($options['serve_fails'] ?? false) ? 'exit 1' : ':';
+    $offResult = ($options['off_fails'] ?? false) ? 'exit 1' : ':';
+
+    file_put_contents(test()->devRoot.'/bin/tailscale', <<<BASH
+#!/usr/bin/env bash
+printf '%s %s\n' "\$(basename "\$0")" "\$*" >> "\$DEV_TEST_LOG"
+case "\$*" in
+  'status --json --peers=false')
+    cat <<'JSON'
+{$status}
+JSON
+    ;;
+  'serve status --json')
+    cat <<'JSON'
+{$serveStatus}
+JSON
+    ;;
+  'serve --bg --https='*)
+    {$serveResult}
+    ;;
+  'serve --https='*)
+    {$offResult}
+    ;;
+esac
+exit 0
+BASH);
+    chmod(test()->devRoot.'/bin/tailscale', 0755);
+}
+
 it('shows usage and rejects invalid arguments', function () {
     $help = runDevScript('main', ['--help']);
     $extra = runDevScript('main', ['start', 'ubuntu-root', 'extra']);
@@ -142,6 +225,8 @@ it('gives a worktree branch its own port block, tailscale ports, and stable data
         ->toContain('COMPOSE_PROJECT_NAME=coolify-dev-fix-some_thing')
         ->toContain('DEVELOPMENT_QEMU_SLOT=2')
         ->toContain('APP_URL=https://devserver.example.ts.net:20020')
+        ->toContain('VITE_HOST=devserver.example.ts.net')
+        ->toContain('VITE_PROTOCOL=https')
         ->toContain('FORWARD_PUSHER_PORT=20021')
         ->toContain('FORWARD_TERMINAL_PORT=20022')
         ->toContain('FORWARD_DB_PORT=20023')
@@ -381,4 +466,209 @@ it('never tears down the main checkout instance', function () {
 
     expect($process->isSuccessful())->toBeFalse()
         ->and($this->devRoot.'/main/.dev-instances/main.env')->toBeFile();
+});
+
+it('serves the dashboard on the detected tailnet host and points vite at it', function () {
+    dropExplicitAppUrl();
+    installTailscaleFake();
+
+    $process = runDevScript('main', ['start']);
+
+    expect($process->isSuccessful())->toBeTrue($process->getErrorOutput())
+        ->and(devInstanceEnv('main'))
+        ->toContain('APP_URL=https://phone-dev.tailnet.ts.net:8000')
+        ->toContain('VITE_HOST=phone-dev.tailnet.ts.net')
+        ->toContain('VITE_PROTOCOL=https')
+        ->toContain('DEV_TAILSCALE_SERVED_HOST=phone-dev.tailnet.ts.net')
+        ->and(devScriptLog())
+        ->toContain('tailscale serve --bg --https=8000 http://127.0.0.1:8000')
+        ->toContain('tailscale serve --bg --https=6001 http://127.0.0.1:6001')
+        ->toContain('tailscale serve --bg --https=6002 http://127.0.0.1:6002')
+        ->toContain('tailscale serve --bg --https=5173 http://127.0.0.1:5173');
+});
+
+it('leaves the dashboard on localhost when tailscale is turned off', function () {
+    dropExplicitAppUrl();
+    installTailscaleFake();
+
+    $process = runDevScript('main', ['start'], ['COOLIFY_DEV_TAILSCALE' => 'off']);
+
+    expect($process->isSuccessful())->toBeTrue($process->getErrorOutput())
+        ->and(devInstanceEnv('main'))
+        ->toContain('APP_URL=http://localhost:8000')
+        ->not->toContain('VITE_HOST')
+        ->not->toContain('VITE_PROTOCOL')
+        ->not->toContain('DEV_TAILSCALE_SERVED_HOST')
+        ->and(devScriptLog())->not->toContain('tailscale serve');
+});
+
+it('falls back to localhost without a word when tailscale is down', function () {
+    dropExplicitAppUrl();
+    installTailscaleFake(['status' => 'down']);
+
+    $process = runDevScript('main', ['start']);
+
+    expect($process->isSuccessful())->toBeTrue($process->getErrorOutput())
+        ->and(devInstanceEnv('main'))
+        ->toContain('APP_URL=http://localhost:8000')
+        ->not->toContain('VITE_HOST')
+        ->and(devScriptLog())->not->toContain('tailscale serve')
+        ->and($process->getErrorOutput())->not->toContain('Tailscale');
+});
+
+it('warns but still starts on localhost when COOLIFY_DEV_TAILSCALE is on and detection fails', function () {
+    dropExplicitAppUrl();
+    installTailscaleFake(['status' => 'down']);
+
+    $process = runDevScript('main', ['start'], ['COOLIFY_DEV_TAILSCALE' => 'on']);
+
+    expect($process->isSuccessful())->toBeTrue($process->getErrorOutput())
+        ->and($process->getErrorOutput())->toContain('COOLIFY_DEV_TAILSCALE=on')
+        ->and(devInstanceEnv('main'))
+        ->toContain('APP_URL=http://localhost:8000')
+        ->not->toContain('VITE_HOST');
+});
+
+it('keeps an explicit app url from .env over the detected tailnet host', function () {
+    installTailscaleFake();
+
+    $process = runDevScript('main', ['start']);
+
+    expect($process->isSuccessful())->toBeTrue($process->getErrorOutput())
+        ->and(devInstanceEnv('main'))
+        ->toContain('APP_URL=https://devserver.example.ts.net:8000')
+        ->toContain('VITE_HOST=devserver.example.ts.net')
+        ->toContain('VITE_PROTOCOL=https')
+        ->and(devScriptLog())->not->toContain('tailscale status --json');
+});
+
+it('keeps the stored tailnet host for commands that do not start the instance', function () {
+    dropExplicitAppUrl();
+    installTailscaleFake();
+    runDevScript('main', ['start']);
+
+    installTailscaleFake(['status' => 'down']);
+    $process = runDevScript('main', ['exec', 'php', 'artisan', 'migrate']);
+
+    expect($process->isSuccessful())->toBeTrue($process->getErrorOutput())
+        ->and(devInstanceEnv('main'))->toContain('APP_URL=https://phone-dev.tailnet.ts.net:8000');
+});
+
+it('treats a localhost app url in .env as unset and still detects the tailnet host', function () {
+    file_put_contents($this->devRoot.'/main/.env', "APP_URL=http://localhost\nDEV_BIND_ADDRESS=127.0.0.1\n");
+    installTailscaleFake();
+
+    $process = runDevScript('main', ['start']);
+
+    expect($process->isSuccessful())->toBeTrue($process->getErrorOutput())
+        ->and(devInstanceEnv('main'))->toContain('APP_URL=https://phone-dev.tailnet.ts.net:8000');
+});
+
+it('falls back to localhost when the tailnet has no https certificates', function () {
+    dropExplicitAppUrl();
+    installTailscaleFake(['status' => 'no-cert']);
+
+    $process = runDevScript('main', ['start']);
+
+    expect($process->isSuccessful())->toBeTrue($process->getErrorOutput())
+        ->and(devInstanceEnv('main'))
+        ->toContain('APP_URL=http://localhost:8000')
+        ->not->toContain('VITE_HOST')
+        ->and(devScriptLog())->not->toContain('tailscale serve');
+});
+
+it('does not overwrite an existing tailscale serve entry on one of its ports', function () {
+    dropExplicitAppUrl();
+    installTailscaleFake(['serve_status' => <<<'JSON'
+{
+  "Web": {
+    "phone-dev.tailnet.ts.net:5173": {
+      "Handlers": {
+        "/": {
+          "Proxy": "http://127.0.0.1:9999"
+        }
+      }
+    }
+  }
+}
+JSON]);
+
+    $process = runDevScript('main', ['start']);
+
+    expect($process->isSuccessful())->toBeTrue($process->getErrorOutput())
+        ->and($process->getErrorOutput())->toContain('5173')
+        ->and(devScriptLog())
+        ->toContain('tailscale serve --bg --https=8000 http://127.0.0.1:8000')
+        ->not->toContain('tailscale serve --bg --https=5173');
+});
+
+it('warns and still starts when tailscale serve fails', function () {
+    dropExplicitAppUrl();
+    installTailscaleFake(['serve_fails' => true]);
+
+    $process = runDevScript('main', ['start']);
+
+    expect($process->isSuccessful())->toBeTrue($process->getErrorOutput())
+        ->and($process->getErrorOutput())->toContain('COOLIFY_DEV_TAILSCALE=off')
+        ->and(devInstanceEnv('main'))->toContain('APP_URL=https://phone-dev.tailnet.ts.net:8000');
+});
+
+it('removes the old served ports when the instance falls back to localhost', function () {
+    dropExplicitAppUrl();
+    installTailscaleFake();
+    runDevScript('main', ['start']);
+    file_put_contents($this->devLog, '');
+
+    $process = runDevScript('main', ['start'], ['COOLIFY_DEV_TAILSCALE' => 'off']);
+
+    expect($process->isSuccessful())->toBeTrue($process->getErrorOutput())
+        ->and(devScriptLog())
+        ->toContain('tailscale serve --https=8000 off')
+        ->toContain('tailscale serve --https=6001 off')
+        ->toContain('tailscale serve --https=6002 off')
+        ->toContain('tailscale serve --https=5173 off')
+        ->and(devInstanceEnv('main'))
+        ->toContain('APP_URL=http://localhost:8000')
+        ->not->toContain('DEV_TAILSCALE_SERVED_HOST');
+});
+
+it('removes the served ports on destroy after a stop rewrote the env', function () {
+    dropExplicitAppUrl();
+    installTailscaleFake();
+    runDevScript('main', ['start']);
+    runDevScript('main', ['stop']);
+    file_put_contents($this->devLog, '');
+
+    runDevScript('main', ['destroy', 'main']);
+
+    expect(devScriptLog())
+        ->toContain('tailscale serve --https=8000 off')
+        ->toContain('tailscale serve --https=6001 off')
+        ->toContain('tailscale serve --https=6002 off')
+        ->toContain('tailscale serve --https=5173 off');
+});
+
+it('forgets the served ports when nothing is left to remove', function () {
+    dropExplicitAppUrl();
+    installTailscaleFake();
+    runDevScript('main', ['start']);
+
+    // `tailscale serve --https=<port> off` fails when the entry is already gone; the marker
+    // must still clear, or every later start retries a removal that can never succeed.
+    installTailscaleFake(['off_fails' => true]);
+    $process = runDevScript('main', ['start'], ['COOLIFY_DEV_TAILSCALE' => 'off']);
+
+    expect($process->isSuccessful())->toBeTrue($process->getErrorOutput())
+        ->and(devInstanceEnv('main'))->not->toContain('DEV_TAILSCALE_SERVED_HOST');
+});
+
+it('starts a fresh checkout that has no .env yet', function () {
+    unlink($this->devRoot.'/main/.env');
+    installTailscaleFake(['status' => 'down']);
+
+    $process = runDevScript('main', ['start']);
+
+    expect($process->isSuccessful())->toBeTrue($process->getErrorOutput())
+        ->and(devInstanceEnv('main'))->toContain('APP_URL=http://localhost:8000')
+        ->and(devScriptLog())->not->toContain('--env-file .env');
 });
